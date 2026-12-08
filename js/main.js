@@ -1,22 +1,101 @@
 (function () {
-  var $result = document.getElementById("result");
+  // Pinned EJS version: an unpinned CDN URL breaks the playground whenever
+  // a new EJS release changes its browser build.
+  var EJS_URL = "https://unpkg.com/ejs@7.0.2/ejs.min.js",
+    RENDER_TIMEOUT = 2000,
+    UPDATE_DELAY = 300;
 
-  function update() {
-    var result = null,
-      input = editor.getValue();
-    try {
-      result = ejs.render(input);
-      $result.parentNode.style.background = "#2E2E2E";
-    } catch (e) {
-      result = e.stack;
-      $result.parentNode.style.background = "#c0392b";
-    }
+  // The templates are rendered in a Web Worker, so an infinite loop in the
+  // template cannot freeze the page: the worker is killed after a timeout.
+  var WORKER_SOURCE =
+    "importScripts(" + JSON.stringify(EJS_URL) + ");\n" +
+    "onmessage = function (e) {\n" +
+    "  postMessage({ started: true });\n" +
+    "  try {\n" +
+    "    postMessage({ error: false, result: ejs.render(e.data) });\n" +
+    "  } catch (err) {\n" +
+    "    postMessage({ error: true, result: err.stack || String(err) });\n" +
+    "  }\n" +
+    "};";
+  var WORKER_URL = URL.createObjectURL(
+    new Blob([WORKER_SOURCE], { type: "application/javascript" })
+  );
 
-    if (/html/.test(location.search)) {
+  var $result = document.getElementById("result"),
+    worker = null,
+    busy = false,
+    renderTimer = null,
+    updateTimer = null;
+
+  function show(result, error) {
+    $result.parentNode.style.background = error ? "#c0392b" : "#2E2E2E";
+    if (/html/.test(location.search) && !error) {
       $result.innerHTML = result;
     } else {
       $result.textContent = result;
     }
+  }
+
+  function done() {
+    busy = false;
+    clearTimeout(renderTimer);
+  }
+
+  function killWorker() {
+    if (worker) {
+      worker.terminate();
+      worker = null;
+    }
+    done();
+  }
+
+  function getWorker() {
+    if (worker) {
+      return worker;
+    }
+    worker = new Worker(WORKER_URL);
+    worker.onmessage = function (e) {
+      // EJS is loaded and the rendering started: from now on, limit its time
+      if (e.data.started) {
+        return startTimer();
+      }
+      done();
+      show(e.data.result, e.data.error);
+    };
+    worker.onerror = function (e) {
+      e.preventDefault();
+      killWorker();
+      show("Failed to load EJS: " + (e.message || EJS_URL), true);
+    };
+    return worker;
+  }
+
+  function render(input) {
+    // A previous render is still running: drop it.
+    if (busy) {
+      killWorker();
+    }
+    busy = true;
+    getWorker().postMessage(input);
+  }
+
+  function startTimer() {
+    clearTimeout(renderTimer);
+    renderTimer = setTimeout(function () {
+      killWorker();
+      show(
+        "Error: Rendering took longer than " + RENDER_TIMEOUT / 1000 +
+          " seconds and was stopped (is there an infinite loop?).",
+        true
+      );
+    }, RENDER_TIMEOUT);
+  }
+
+  function update() {
+    clearTimeout(updateTimer);
+    updateTimer = setTimeout(function () {
+      render(editor.getValue());
+    }, UPDATE_DELAY);
   }
 
   var editor = ace.edit("editor");
@@ -47,14 +126,36 @@ Let's see some random numbers:
 
 function myFunction() {
   const copyText = document.getElementById("result").textContent;
-  const textArea = document.createElement("textarea");
-  textArea.textContent = copyText;
-  document.body.append(textArea);
-  textArea.select();
-  document.execCommand("copy");
-  document.getElementById("copy").textContent = "Copied to Clipboard";
-  document.getElementById("copy").style.width = "20rem";
-  document.getElementById("copy").style.marginLeft = "24rem";
+  const $copy = document.getElementById("copy");
+
+  function copied(ok) {
+    $copy.textContent = ok ? "Copied to Clipboard" : "Copy Failed";
+    clearTimeout(myFunction.timer);
+    myFunction.timer = setTimeout(function () {
+      $copy.textContent = "Copy Output";
+    }, 2000);
+  }
+
+  function fallback() {
+    const textArea = document.createElement("textarea");
+    textArea.value = copyText;
+    document.body.append(textArea);
+    textArea.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch (e) {}
+    textArea.remove();
+    copied(ok);
+  }
+
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(copyText).then(function () {
+      copied(true);
+    }, fallback);
+  } else {
+    fallback();
+  }
 }
 
 function FullScreen() {
